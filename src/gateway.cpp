@@ -20,6 +20,11 @@ Gateway::~Gateway() { stop(); }
 
 void Gateway::stop() {
     running_ = false;
+    if (mqtt_.isConnected()) {
+        // 正常退出必须主动发 offline（LWT 只在异常断开时触发）；
+        // waitMs=500 让 offline 落袋再 disconnect，避免发不出去
+        mqtt_.publish(cfg_.statusTopic, R"({"status":"offline"})", 1, true, /*waitMs=*/500);
+    }
     if (eventFd_ >= 0) { ::close(eventFd_); eventFd_ = -1; }
     if (timerFd_ >= 0) { ::close(timerFd_); timerFd_ = -1; }
     if (epollFd_ >= 0) { ::close(epollFd_); epollFd_ = -1; }
@@ -32,13 +37,7 @@ bool Gateway::start(const Config& config) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
-    mqtt_.setMessageHandler([this](const std::string& t, const std::string& p) {
-        onMqttMessage(t, p);
-    });
-    if (!mqtt_.connect(cfg_.mqttBroker,cfg_.mqttClientId)) return false;
-    if (!mqtt_.subscribe(cfg_.requestTopic, cfg_.mqttQos)) return false;
-    std::cout << "[gateway] subscribed to " << cfg_.requestTopic << std::endl;
-
+    // 1. 先打开本地 CAN（本地实时链路优先）
     if (!can_.open(cfg_.canIface, cfg_.txId, cfg_.rxId, cfg_.extAddr)) {
         std::cerr << "[gateway] CAN open failed on " << cfg_.canIface << std::endl;
         return false;
@@ -47,6 +46,27 @@ bool Gateway::start(const Config& config) {
               << " tx=0x" << std::hex << cfg_.txId
               << " rx=0x" << cfg_.rxId << std::dec << std::endl;
 
+    // 2. 再连接 MQTT，失败时指数退避重试，Ctrl+C 可中断
+    mqtt_.setMessageHandler([this](const std::string& t, const std::string& p) {
+        onMqttMessage(t, p);
+    });
+    mqtt_.setStateHandler([](bool up, const std::string& cause) {
+        std::cout << "[gateway] MQTT " << (up ? "UP" : "DOWN")
+                  << " (" << cause << ")" << std::endl;
+    });
+    if (!mqtt_.connect(cfg_.mqttBroker, cfg_.mqttClientId, cfg_.statusTopic,
+                       [] { return g_stop.load(); })) {
+        can_.close();
+        return false;
+    }
+    if (!mqtt_.subscribe(cfg_.requestTopic, cfg_.mqttQos)) {
+        can_.close();
+        mqtt_.disconnect();
+        return false;
+    }
+    std::cout << "[gateway] subscribed to " << cfg_.requestTopic << std::endl;
+
+    // 3. 建 epoll / eventfd / timerfd ...（后面保持不变）
     epollFd_ = epoll_create1(0);
     eventFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     timerFd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
@@ -62,7 +82,7 @@ bool Gateway::start(const Config& config) {
 
     struct itimerspec ts{};
     ts.it_interval.tv_sec  = 0;
-    ts.it_interval.tv_nsec = 100 * 1000 * 1000;   // 100ms
+    ts.it_interval.tv_nsec = 100 * 1000 * 1000;
     ts.it_value            = ts.it_interval;
     timerfd_settime(timerFd_, 0, &ts, nullptr);
     ev.events  = EPOLLIN;
@@ -71,6 +91,8 @@ bool Gateway::start(const Config& config) {
 
     running_ = true;
     std::cout << "[gateway] entering event loop (Ctrl+C to stop)" << std::endl;
+
+    // ... 后面事件循环不变
 
     struct epoll_event events[8];
     while (running_ && !g_stop.load()) {
@@ -254,3 +276,19 @@ void Gateway::checkTimeout() {
 //     if (fds[1].revents & POLLIN) { drainEventFd(); pump(); }
 //     if (fds[2].revents & POLLIN) { drainTimerFd(); checkTimeout(); }
 // }
+
+// 如果多客户端怎么处理clientid
+// A 网关要改什么
+// 订阅改成通配符： +
+// cpp
+// mqtt_.subscribe("/vehicle/vin123/client/+/request", qos);
+// onMqttMessage(topic, payload) 不能再 (void)topic，要解析 topic 里的 clientId：
+//
+// text
+// /vehicle/vin123/client/CarErect_1234/request
+//                         ^^^^^^^^^^^^^^
+// 入队时把来源 responseTopic 一起带上：
+//
+// cpp
+// /vehicle/vin123/client/CarErect_1234/response
+

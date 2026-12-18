@@ -1,4 +1,3 @@
-
 //
 // car_erect.cpp (增强版 v5 / 修复版)
 // 小型汽车端调试工具：模拟手机App，发送UDS诊断请求并显示响应
@@ -28,6 +27,10 @@
 #include <condition_variable>
 #include <unistd.h>
 #include <algorithm>
+
+// 0=unknown, 1=online, 2=offline
+static std::atomic<int> g_gatewayState{0};
+static std::string g_statusTopic = "/vehicle/vin123/gateway/status";
 
 static std::atomic<bool> g_running{true};
 void onSignal(int) { g_running.store(false); }
@@ -82,17 +85,38 @@ static std::string extractAscii(const std::vector<uint8_t>& b) {
 }
 
 struct ErectCallback : virtual mqtt::callback {
-    void message_arrived(mqtt::const_message_ptr msg) override {
-        std::string payload = msg->to_string();
-        std::cout << "\n[响应] " << msg->get_topic() << "\n       " << payload << "\n";
+    std::string statusTopic;
 
+    void message_arrived(mqtt::const_message_ptr msg) override {
+        std::string topic = msg->get_topic();
+        std::string payload = msg->to_string();
+
+        // 状态主题：只更新在线状态，不进响应槽
+        if (topic == statusTopic) {
+            bool online = payload.find("\"online\"") != std::string::npos;
+            bool offline = payload.find("\"offline\"") != std::string::npos;
+            {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                if (online)  g_gatewayState.store(1);
+                if (offline) g_gatewayState.store(2);
+            }
+            g_cv.notify_all();   // 网关离线时唤醒可能正在等响应的主线程
+            std::cout << "\n[网关状态] "
+                      << (online ? "online" : offline ? "offline" : "unknown")
+                      << "  " << payload << std::endl;
+            return;
+        }
+
+        // 其余按原来的响应处理
+        std::cout << "\n[响应] " << topic << "\n       " << payload << "\n";
         auto bytes = parseHexFromPayload(payload);
         std::lock_guard<std::mutex> lk(g_mtx);
         g_respBytes = bytes;
         g_respRaw   = payload;
         g_respArrived = true;
-        g_cv.notify_all();   // 唤醒正在等待的主线程（谓词自行判断是否匹配本请求）
+        g_cv.notify_all();
     }
+
     void connection_lost(const std::string& cause) override {
         std::cout << "\n[连接断开] " << cause << std::endl;
         g_running.store(false);
@@ -107,7 +131,10 @@ static std::string toHex2(uint8_t v) {
 // 把字节数组拼成可读 hex（带空格）
 static std::string bytesToHexStr(const std::vector<uint8_t>& b) {
     std::string s;
-    for (size_t i = 0; i < b.size(); ++i) { s += toHex2(b[i]); if (i + 1 < b.size()) s += " "; }
+    for (size_t i = 0; i < b.size(); ++i) {
+        s += toHex2(b[i]);
+        if (i + 1 < b.size()) s += " ";
+    }
     return s;
 }
 
@@ -133,11 +160,12 @@ int main(int argc, char* argv[]) {
     std::string respTopic = "/vehicle/vin123/diagnostic/response";
 
     int opt;
-    while ((opt = getopt(argc, argv, "b:t:r:h")) != -1) {
+    while ((opt = getopt(argc, argv, "b:t:r:s:h")) != -1) {
         switch (opt) {
             case 'b': broker = optarg; break;
             case 't': reqTopic = optarg; break;
             case 'r': respTopic = optarg; break;
+            case 's': g_statusTopic = optarg; break;
             case 'h': printHelp(); return 0;
             default: printHelp(); return 1;
         }
@@ -148,6 +176,7 @@ int main(int argc, char* argv[]) {
     std::string clientId = "CarErect_" + std::to_string(getpid());
     mqtt::async_client client(broker, clientId);
     ErectCallback cb;
+    cb.statusTopic = g_statusTopic;   // 必须在 set_callback 前配置好，避免回调线程竞争
     client.set_callback(cb);
 
     // "0x27"/"27" -> 0x27
@@ -166,9 +195,18 @@ int main(int argc, char* argv[]) {
         return false;
     };
 
+    auto gatewayOffline = []() {
+        return g_gatewayState.load() == 2;
+    };
+
     // ===== 核心：发一条请求，阻塞等待“属于本请求”的一条响应（带超时）=====
     auto sendUds = [&](const std::string& sidHex, const std::string& dataHex,
                        std::vector<uint8_t>& respOut, int timeoutMs = 2000) -> bool {
+        if (gatewayOffline()) {
+            std::cout << "[发送] 网关离线，请求未发送" << std::endl;
+            return false;
+        }
+
         uint8_t reqSid = sidToInt(sidHex);
         std::string payload = R"({"sid":")" + sidHex + R"(","data":")" + normalizeHex(dataHex) + R"("})";
 
@@ -184,11 +222,16 @@ int main(int argc, char* argv[]) {
 
         std::unique_lock<std::mutex> lk(g_mtx);
         bool got = g_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&]{
-            // 只有“到达且属于本请求”才返回；心跳的 7E 80 不会唤醒等待 0x22 的线程
-            return (g_respArrived && respMatches(g_respBytes, reqSid)) || !g_running.load();
+            // 只有“到达且属于本请求”才返回；网关离线或退出时提前唤醒
+            return (g_respArrived && respMatches(g_respBytes, reqSid))
+                   || !g_running.load()
+                   || g_gatewayState.load() == 2;
         });
-        if (got && g_respArrived && respMatches(g_respBytes, reqSid)) { respOut = g_respBytes; return true; }
-        return false;   // 超时 / 运行中断
+        if (got && g_respArrived && respMatches(g_respBytes, reqSid)) {
+            respOut = g_respBytes;
+            return true;
+        }
+        return false;   // 超时 / 网关离线 / 运行中断
     };
 
     auto isNegative = [](const std::vector<uint8_t>& b){ return b.size() >= 3 && b[0] == 0x7F; };
@@ -198,7 +241,9 @@ int main(int argc, char* argv[]) {
     auto doUnlock = [&]() -> bool {
         std::vector<uint8_t> r;
         if (!sendUds("0x27", "01", r)) {
-            std::cout << "[解锁] 请求种子超时（未收到匹配响应）" << std::endl; return false;
+            std::cout << (gatewayOffline() ? "[解锁] 网关离线，取消"
+                                           : "[解锁] 请求种子超时（未收到匹配响应）") << std::endl;
+            return false;
         }
         if (isNegative(r)) {
             uint8_t c = nrc(r);
@@ -209,12 +254,16 @@ int main(int argc, char* argv[]) {
             return false;
         }
         if (r.size() < 6 || r[0] != 0x67) {
-            std::cout << "[解锁] 种子响应格式异常: " << bytesToHexStr(r) << std::endl; return false;
+            std::cout << "[解锁] 种子响应格式异常: " << bytesToHexStr(r) << std::endl;
+            return false;
         }
         uint32_t seed = (uint32_t(r[2]) << 24) | (uint32_t(r[3]) << 16)
                       | (uint32_t(r[4]) << 8)  | uint32_t(r[5]);
         std::cout << "[解锁] 收到种子 seed = 0x" << std::hex << seed << std::dec << std::endl;
-        if (seed == 0) { std::cout << "[解锁] seed=0，ECU认为已解锁" << std::endl; return true; }
+        if (seed == 0) {
+            std::cout << "[解锁] seed=0，ECU认为已解锁" << std::endl;
+            return true;
+        }
 
         uint32_t key = computeKey(seed);
         char kbuf[16]; snprintf(kbuf, sizeof(kbuf), "%08X", key);
@@ -222,9 +271,14 @@ int main(int argc, char* argv[]) {
         std::cout << "[解锁] 计算密钥 key = 0x" << kbuf << std::endl;
 
         std::vector<uint8_t> r2;
-        if (!sendUds("0x27", data, r2)) { std::cout << "[解锁] 发送密钥超时" << std::endl; return false; }
+        if (!sendUds("0x27", data, r2)) {
+            std::cout << (gatewayOffline() ? "[解锁] 网关离线，取消"
+                                           : "[解锁] 发送密钥超时") << std::endl;
+            return false;
+        }
         if (r2[0] == 0x67 && r2.size() >= 2 && r2[1] == 0x02) {
-            std::cout << "[解锁] 成功 ✔ (67 02)" << std::endl; return true;
+            std::cout << "[解锁] 成功 ✔ (67 02)" << std::endl;
+            return true;
         }
         if (isNegative(r2)) {
             uint8_t c = nrc(r2);
@@ -241,17 +295,28 @@ int main(int argc, char* argv[]) {
     // ===== 读取 DID，遇到 0x33 自动解锁重试 =====
     auto doRead = [&](const std::string& didArg) {
         std::string d = normalizeHex(didArg);          // "191" -> "0191"
-        if (d.size() == 4) d = d.substr(0,2) + " " + d.substr(2);   // "F1 91"
+        if (d.size() == 4) d = d.substr(0, 2) + " " + d.substr(2);   // "F1 91"
         std::vector<uint8_t> r;
-        if (!sendUds("0x22", d, r)) { std::cout << "[读DID] 超时未收到响应" << std::endl; return; }
+        if (!sendUds("0x22", d, r)) {
+            std::cout << (gatewayOffline() ? "[读DID] 网关离线，取消"
+                                           : "[读DID] 超时未收到响应") << std::endl;
+            return;
+        }
         if (isNegative(r) && nrc(r) == 0x33) {
             std::cout << "[读DID] 被拒绝(0x33 securityAccessDenied)，自动触发解锁..." << std::endl;
             if (doUnlock()) {
-                if (!sendUds("0x22", d, r)) { std::cout << "[读DID] 重试超时" << std::endl; return; }
-            } else { std::cout << "[读DID] 解锁失败，请确认已进入非默认会话 (session 03)" << std::endl; return; }
+                if (!sendUds("0x22", d, r)) {
+                    std::cout << (gatewayOffline() ? "[读DID] 网关离线，取消"
+                                                   : "[读DID] 重试超时") << std::endl;
+                    return;
+                }
+            } else {
+                std::cout << "[读DID] 解锁失败，请确认已进入非默认会话 (session 03)" << std::endl;
+                return;
+            }
         }
         if (!isNegative(r) && r.size() >= 3 && r[0] == 0x62) {
-            std::vector<uint8_t> data(r.begin()+3, r.end());
+            std::vector<uint8_t> data(r.begin() + 3, r.end());
             std::cout << "[读DID] OK，数据: " << bytesToHexStr(data)
                       << "  ASCII: \"" << extractAscii(data) << "\"" << std::endl;
         } else if (isNegative(r)) {
@@ -271,19 +336,25 @@ int main(int argc, char* argv[]) {
         client.connect()->wait();
         std::cout << " OK" << std::endl;
         client.subscribe(respTopic, 1)->wait();
+        client.subscribe(g_statusTopic, 1)->wait();
+        std::cout << "[订阅] " << g_statusTopic << std::endl;
         std::cout << "[订阅] " << respTopic << std::endl;
         printHelp();
 
-        kaThread = std::thread([&](mqtt::async_client& c, const std::string& topic){
+        kaThread = std::thread([&](mqtt::async_client& c, const std::string& topic) {
             while (g_running.load()) {
-                if (keepaliveOn.load()) {
+                // 只有网关在线时才发心跳，避免离线时堆积无效请求
+                if (keepaliveOn.load() && g_gatewayState.load() == 1) {
                     std::string p = R"({"sid":"0x3E","data":"80"})";
-                    auto m = mqtt::make_message(topic, p); m->set_qos(1);
+                    auto m = mqtt::make_message(topic, p);
+                    m->set_qos(1);
                     // 与手动发送共用 g_sendMtx，避免 publish 交错
                     std::lock_guard<std::mutex> slk(g_sendMtx);
                     try { c.publish(m); } catch (...) {}
                 }
-                std::this_thread::sleep_for(std::chrono::seconds(3));
+                // 100ms 分段 sleep，退出时不用等满 3 秒
+                for (int i = 0; i < 30 && g_running.load(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }, std::ref(client), reqTopic);
 
@@ -295,36 +366,62 @@ int main(int argc, char* argv[]) {
             if (s == std::string::npos) { std::cout << "> " << std::flush; continue; }
             std::string cmd = line.substr(s, e - s + 1);
 
-            if (cmd == "quit" || cmd == "exit") break;
-            else if (cmd == "help") printHelp();
+            if (cmd == "quit" || cmd == "exit") {
+                g_running.store(false);
+                break;
+            }
+            if (cmd == "help") printHelp();
             else if (cmd.rfind("read ", 0) == 0)      doRead(cmd.substr(5));
             else if (cmd == "unlock")                 doUnlock();
             else if (cmd.rfind("session ", 0) == 0) {
                 std::string sub = normalizeHex(cmd.substr(8));   // "3" -> "03"
                 std::vector<uint8_t> r;
-                if (!sendUds("0x10", sub, r)) { std::cout << "[会话] 切换超时" << std::endl; }
-                else if (isNegative(r)) std::cout << "[会话] 切换失败 NRC=0x" << std::hex << (int)nrc(r) << std::dec << std::endl;
-                else std::cout << "[会话] 已切换至 0x" << sub << (r.size() && r[0]==0x50 ? " ✔" : " (异常响应)") << std::endl;
+                if (!sendUds("0x10", sub, r)) {
+                    std::cout << (gatewayOffline() ? "[会话] 网关离线，取消"
+                                                   : "[会话] 切换超时") << std::endl;
+                } else if (isNegative(r)) {
+                    std::cout << "[会话] 切换失败 NRC=0x" << std::hex << (int)nrc(r) << std::dec << std::endl;
+                } else {
+                    std::cout << "[会话] 已切换至 0x" << sub
+                              << (r.size() && r[0] == 0x50 ? " ✔" : " (异常响应)") << std::endl;
+                }
             }
-            else if (cmd == "keepalive on")  { keepaliveOn = true;  std::cout << "[保活] 0x3E 心跳已开启（不影响手动请求）" << std::endl; }
-            else if (cmd == "keepalive off") { keepaliveOn = false; std::cout << "[保活] 0x3E 心跳已关闭" << std::endl; }
+            else if (cmd == "keepalive on")  {
+                keepaliveOn = true;
+                std::cout << "[保活] 0x3E 心跳已开启（不影响手动请求）" << std::endl;
+            }
+            else if (cmd == "keepalive off") {
+                keepaliveOn = false;
+                std::cout << "[保活] 0x3E 心跳已关闭" << std::endl;
+            }
             else if (cmd.rfind("raw ", 0) == 0) {
                 std::string hex = normalizeHex(cmd.substr(4));   // 过滤空格、补偶数位
-                if (hex.size() < 2) { std::cout << "参数太短" << std::endl; }
-                else {
+                if (hex.size() < 2) {
+                    std::cout << "参数太短" << std::endl;
+                } else {
                     std::string sid  = "0x" + hex.substr(0, 2);
                     std::string data = hex.size() > 2 ? hex.substr(2) : "";
                     std::string spaced;
-                    for (size_t i = 0; i < data.size(); i += 2) { spaced += data.substr(i, 2); if (i + 2 < data.size()) spaced += " "; }
+                    for (size_t i = 0; i < data.size(); i += 2) {
+                        spaced += data.substr(i, 2);
+                        if (i + 2 < data.size()) spaced += " ";
+                    }
                     std::vector<uint8_t> r;
-                    if (!sendUds(sid, spaced, r)) std::cout << "[原始] 超时未收到匹配响应" << std::endl;
-                    else std::cout << "[原始] 响应: " << bytesToHexStr(r) << std::endl;
+                    if (!sendUds(sid, spaced, r)) {
+                        std::cout << (gatewayOffline() ? "[原始] 网关离线，取消"
+                                                       : "[原始] 超时未收到匹配响应") << std::endl;
+                    } else {
+                        std::cout << "[原始] 响应: " << bytesToHexStr(r) << std::endl;
+                    }
                 }
             }
-            else std::cout << "未知命令，输入 help 查看帮助" << std::endl;
+            else {
+                std::cout << "未知命令，输入 help 查看帮助" << std::endl;
+            }
             std::cout << "> " << std::flush;
         }
 
+        g_running.store(false);
         keepaliveOn = false;
         if (kaThread.joinable()) kaThread.join();
         std::cout << "\n[断开] ..." << std::endl;

@@ -11,6 +11,7 @@ struct Config {
     std::string requestTopic  = "/vehicle/vin123/diagnostic/request";
     std::string responseTopic = "/vehicle/vin123/diagnostic/response";
     int         mqttQos       = 1;
+    std::string statusTopic   = "/vehicle/vin123/gateway/status";
 
     // ---- SocketCAN / ISO-TP ----
     std::string canIface = "vcan0";   // 虚拟 CAN 接口
